@@ -23,7 +23,8 @@ sys.path.append(cwd)
 sys.path.append(os.path.join(cwd, "GPT_SoVITS"))
 
 try:
-    from run_trt_inference import GPTSoVITS_TRT_Inference, split_text, spectrogram_torch
+    from run_trt_inference import GPTSoVITS_TRT_Inference, split_text
+    from GPT_SoVITS.module.mel_processing import spectrogram_torch
     import librosa
 except ImportError:
     logger.error("Failed to import GPTSoVITS_TRT_Inference. Ensure run_trt_inference.py exists and dependencies are installed.")
@@ -33,7 +34,7 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
     """Subclass of TRT Inference to provide a true token-level streaming generator."""
     
     def infer_stream(self, ref_wav_path, prompt_text, prompt_lang, text, text_lang,
-                     top_k=5, temperature=1.0, noise_scale=0.5, speed=1.0, chunk_length=24, pause_length=0.3):
+                     top_k=5, top_p=1.0, temperature=1.0, noise_scale=0.35, speed=1.0, chunk_length=24, pause_length=0.3):
 
         mute_matrix_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GPT_SoVITS/pretrained_models/gpts1_mute_emb_sim_matrix.pt")
         mute_matrix = torch.load(mute_matrix_path, map_location=self.device) if os.path.exists(mute_matrix_path) else None
@@ -67,7 +68,9 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
                                      center=False).to(self.device).to(self.precision)
 
             wav16k_sv, _ = librosa.load(ref_wav_path, sr=16000)
-            sv_emb = self.sv_model.compute_embedding3(torch.from_numpy(wav16k_sv).to(self.device)[None, :]).detach()
+            sv_emb = self.model_sv_embedding(
+                {"audio": torch.from_numpy(wav16k_sv)[None, :].to(self.device).to(self.precision)}
+            )["sv_embedding"]
             
             sv_size = 20480 if "Pro" in self.version else 512
             if sv_emb.shape[-1] != sv_size:
@@ -82,7 +85,7 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
             
             for seg_idx, seg in enumerate(segments):
                 # Text Segment
-                phones2, bert2, norm_text2 = self.get_phones_and_bert(seg, text_lang, self.version)
+                phones2, bert2, norm_text2 = self.get_phones_and_bert(seg, text_lang, self.version, default_lang=prompt_lang)
                 bert = torch.cat([bert1, bert2], dim=1)[None, :, :].to(self.precision)
                 all_phoneme_ids = torch.tensor(phones1 + phones2, dtype=torch.int64, device=self.device)[None, :]
                 all_phoneme_len = torch.tensor([all_phoneme_ids.shape[1]], dtype=torch.int64, device=self.device)
@@ -102,7 +105,7 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
                 x_len = gpt_enc_out["x_len"]
                 y_len = gpt_enc_out["y_len"]
 
-                current_samples = sample_topk(topk_values, topk_indices, temperature=temperature).to(self.device)
+                current_samples = sample_topk(topk_values, topk_indices, temperature=temperature, top_p=top_p, top_k=top_k).to(self.device)
                 prompt_semantic_gpu = prompt_semantic.to(self.device)
                 
                 # GPT Step Setup
@@ -152,7 +155,8 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
                     audio = self.model_sovits(sovits_inputs)["audio"].flatten()
                     
                     # 动态计算每个token对应的实际样本数，以消除模型内部Padding或舍入导致的累计漂移(有一定效果)
-                    actual_samples_per_token = audio.shape[0] / full_sem.shape[1]
+                    # full_sem is [B, 1, T], so token count is the last dimension
+                    actual_samples_per_token = audio.shape[0] / full_sem.shape[-1]
                     h_count = hist[:, -h_len:].shape[1] if hist is not None else 0
                     c_count = chunk_tokens.shape[1]
                     
@@ -173,7 +177,7 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
                     }, outputs=step_outputs, sync=False)
                     
                     topk_v, topk_i = step_out["topk_values"].detach().cpu(), step_out["topk_indices"].detach().cpu()
-                    current_samples = sample_topk(topk_v, topk_indices=topk_i, temperature=temperature).to(self.device)
+                    current_samples = sample_topk(topk_v, topk_indices=topk_i, temperature=temperature, top_p=top_p, top_k=top_k).to(self.device)
                     
                     if current_samples[0, 0] == 1024: break
                     
@@ -204,8 +208,10 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
                         audio_data = decode_chunk(curr, history_tokens, chunk_queue[0])
                         
                         if prev_fade_out is not None:
-                            fade_in = np.linspace(0, 1, fade_len)
-                            audio_data[:fade_len] = audio_data[:fade_len] * fade_in + prev_fade_out * (1 - fade_in)
+                            fade_n = min(fade_len, len(audio_data), len(prev_fade_out))
+                            if fade_n > 0:
+                                fade_in = np.linspace(0, 1, fade_n)
+                                audio_data[:fade_n] = audio_data[:fade_n] * fade_in + prev_fade_out[-fade_n:] * (1 - fade_in)
                         
                         prev_fade_out = audio_data[-fade_len:]
                         yield audio_data[:-fade_len]
@@ -220,8 +226,10 @@ class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
                     audio_data = decode_chunk(curr, history_tokens, next_chunk)
                     
                     if prev_fade_out is not None:
-                        fade_in = np.linspace(0, 1, fade_len)
-                        audio_data[:fade_len] = audio_data[:fade_len] * fade_in + prev_fade_out * (1 - fade_in)
+                        fade_n = min(fade_len, len(audio_data), len(prev_fade_out))
+                        if fade_n > 0:
+                            fade_in = np.linspace(0, 1, fade_n)
+                            audio_data[:fade_n] = audio_data[:fade_n] * fade_in + prev_fade_out[-fade_n:] * (1 - fade_in)
                     
                     if next_chunk is not None:
                         yield audio_data[:-fade_len]
@@ -319,9 +327,10 @@ async def text_to_speech(request: SpeechRequest):
     
     speed = request.speed if request.speed is not None else defaults.get("speed", 1.0)
     top_k = request.top_k if request.top_k is not None else defaults.get("top_k", 5)
+    top_p = request.top_p if request.top_p is not None else defaults.get("top_p", 1.0)
     temperature = request.temperature if request.temperature is not None else defaults.get("temperature", 1.0)
     pause_length = request.pause_length if request.pause_length is not None else defaults.get("pause_length", 0.3)
-    noise_scale = request.noise_scale if request.noise_scale is not None else defaults.get("noise_scale", 0.5)
+    noise_scale = request.noise_scale if request.noise_scale is not None else defaults.get("noise_scale", 0.35)
     
     ref_audio = request.ref_audio or voice_config.get("ref_audio")
     ref_text = request.ref_text or voice_config.get("ref_text")
@@ -345,7 +354,7 @@ async def text_to_speech(request: SpeechRequest):
             abs_ref_audio = ref_audio if os.path.isabs(ref_audio) else os.path.join(cwd, ref_audio)
             gen = engine.infer_stream(
                 ref_wav_path=abs_ref_audio, prompt_text=ref_text, prompt_lang=ref_lang,
-                text=request.input, text_lang=request.text_lang, top_k=top_k,
+                text=request.input, text_lang=request.text_lang, top_k=top_k, top_p=top_p,
                 temperature=temperature, speed=speed, noise_scale=noise_scale, 
                 chunk_length=request.chunk_length, pause_length=pause_length
             )
