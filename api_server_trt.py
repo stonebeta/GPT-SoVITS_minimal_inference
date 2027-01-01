@@ -13,6 +13,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 
+from voice_config import VoiceConfigManager
+from model_runtime import RuntimeModelManager
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gpt-sovits-trt-api")
@@ -32,12 +35,49 @@ except ImportError:
 
 class GPTSoVITS_TRT_Streaming_Inference(GPTSoVITS_TRT_Inference):
     """Subclass of TRT Inference to provide a true token-level streaming generator."""
-    
+
+    def __init__(self, *args, **kwargs):
+        self._mute_matrix = None
+        self._mute_matrix_loaded = False
+        super().__init__(*args, **kwargs)
+
+    def _get_mute_matrix(self):
+        if not self._mute_matrix_loaded:
+            self._mute_matrix_loaded = True
+            mute_matrix_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "GPT_SoVITS/pretrained_models/gpts1_mute_emb_sim_matrix.pt",
+            )
+            if os.path.exists(mute_matrix_path):
+                try:
+                    self._mute_matrix = torch.load(mute_matrix_path, map_location=self.device, weights_only=True)
+                except Exception as e:
+                    print(f"  - Mute matrix load warning: {e}")
+        return self._mute_matrix
+
+    def warmup(self):
+        super().warmup()
+        try:
+            print("  - Warming up streaming pipeline...")
+            sr = self.hps["data"]["sampling_rate"]
+            dummy_wav = torch.zeros((1, sr), dtype=torch.float32)
+            spectrogram_torch(
+                dummy_wav,
+                self.hps["data"]["filter_length"],
+                sr,
+                self.hps["data"]["hop_length"],
+                self.hps["data"]["win_length"],
+                center=False,
+            )
+            self._get_mute_matrix()
+            print("  - Streaming warmup complete.")
+        except Exception as e:
+            print(f"  - Streaming warmup warning: {e}")
+
     def infer_stream(self, ref_wav_path, prompt_text, prompt_lang, text, text_lang,
                      top_k=5, top_p=1.0, temperature=1.0, noise_scale=0.35, speed=1.0, chunk_length=24, pause_length=0.3):
 
-        mute_matrix_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GPT_SoVITS/pretrained_models/gpts1_mute_emb_sim_matrix.pt")
-        mute_matrix = torch.load(mute_matrix_path, map_location=self.device) if os.path.exists(mute_matrix_path) else None
+        mute_matrix = self._get_mute_matrix()
 
         with torch.cuda.stream(self.stream):
             wav16k, _ = librosa.load(ref_wav_path, sr=16000)
@@ -250,59 +290,46 @@ parser.add_argument("--voices_config", default=os.environ.get("VOICES_CONFIG", "
 parser.add_argument("--device", default="cuda")
 args, _ = parser.parse_known_args()
 
-class ModelManager:
-    """Manages loading and caching of GPT-SoVITS TensorRT engines."""
+class ModelManager(RuntimeModelManager):
+    """Manages loading, caching and lifecycle of GPT-SoVITS TensorRT engines."""
+    backend = "trt"
+
     def __init__(self, bert_path: str, device: str):
-        self.engines: Dict[str, GPTSoVITS_TRT_Streaming_Inference] = {}
+        super().__init__()
         self.bert_path = bert_path
         self.device = device
 
-    def get_engine(self, trt_dir: str) -> GPTSoVITS_TRT_Streaming_Inference:
-        if trt_dir not in self.engines:
-            logger.info(f"Loading new TensorRT model engine from: {trt_dir}")
-            full_trt_dir = trt_dir if os.path.isabs(trt_dir) else os.path.normpath(os.path.join(cwd, trt_dir))
-            
-            engine = GPTSoVITS_TRT_Streaming_Inference(
-                trt_dir=full_trt_dir,
-                bert_path=os.path.normpath(os.path.join(cwd, self.bert_path)),
-                device=self.device
-            )
-            self.engines[trt_dir] = engine
-        return self.engines[trt_dir]
+    def _cache_key(self, model_config: Dict[str, Any]) -> str:
+        trt_path = model_config.get("trt_path")
+        if not trt_path:
+            raise ValueError("trt_path is missing in model config.")
+        return trt_path
 
-class VoiceManager:
-    """Manages voice configurations from voices.json."""
-    def __init__(self, config_path: str):
-        self.config_path = os.path.normpath(os.path.join(cwd, config_path))
-        self.voices: Dict[str, Any] = {}
-        self.load_configs()
+    def _entry_info(self, model_config: Dict[str, Any]) -> Dict[str, Any]:
+        return {"trt_path": model_config.get("trt_path")}
 
-    def load_configs(self):
-        if not os.path.exists(self.config_path):
-            logger.warning(f"Config file {self.config_path} not found.")
-            self.voices = {}
-        else:
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                self.voices = json.load(f)
-        logger.info(f"Loaded {len(self.voices)} voice configurations.")
-
-    def get_voice(self, name: str) -> Dict[str, Any]:
-        if name not in self.voices:
-            self.load_configs()
-        if name not in self.voices:
-            raise HTTPException(status_code=404, detail=f"Voice '{name}' not found.")
-        return self.voices[name]
+    def _create_engine(self, model_config: Dict[str, Any]) -> GPTSoVITS_TRT_Streaming_Inference:
+        trt_path = model_config.get("trt_path")
+        if not trt_path:
+            raise ValueError("trt_path is missing in model config.")
+        logger.info(f"Loading new TensorRT model engine from: {trt_path}")
+        full_trt_dir = trt_path if os.path.isabs(trt_path) else os.path.normpath(os.path.join(cwd, trt_path))
+        return GPTSoVITS_TRT_Streaming_Inference(
+            trt_dir=full_trt_dir,
+            bert_path=os.path.normpath(os.path.join(cwd, self.bert_path)),
+            device=self.device
+        )
 
 # Initialize global managers
 model_manager = ModelManager(args.bert_path, args.device)
-voice_manager = VoiceManager(args.voices_config)
+voice_manager = VoiceConfigManager(args.voices_config, cwd=cwd, logger=logger)
 
 app = FastAPI(title="GPT-SoVITS TensorRT API")
 
 class SpeechRequest(BaseModel):
     input: str
     voice: str = "default"
-    model: str = "gpt-sovits-v2"
+    model: Optional[str] = None
     response_format: str = "wav"
     speed: Optional[float] = None
     top_k: Optional[int] = None
@@ -322,7 +349,9 @@ def audio_array_to_wav_chunk(audio_data: np.ndarray, sr: int):
 
 @app.post("/v1/audio/speech")
 async def text_to_speech(request: SpeechRequest):
-    voice_config = voice_manager.get_voice(request.voice)
+    model_name, model_config, voice_name, voice_config = voice_manager.resolve(
+        request.model or model_manager.active_model, request.voice
+    )
     defaults = voice_config.get("defaults", {})
     
     speed = request.speed if request.speed is not None else defaults.get("speed", 1.0)
@@ -336,15 +365,17 @@ async def text_to_speech(request: SpeechRequest):
     ref_text = request.ref_text or voice_config.get("ref_text")
     ref_lang = request.ref_lang or voice_config.get("ref_lang", "zh")
 
-    trt_path = voice_config.get("trt_path")
+    trt_path = model_config.get("trt_path")
     if not trt_path:
-        raise HTTPException(status_code=400, detail="trt_path is missing in voice config.")
+        raise HTTPException(status_code=400, detail=f"trt_path is missing in model config '{model_name}'.")
 
     if not ref_audio:
         raise HTTPException(status_code=400, detail="Reference audio path is missing.")
 
     try:
-        engine = model_manager.get_engine(trt_path)
+        engine = model_manager.get_engine(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Error loading TensorRT engine: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load TensorRT model: {str(e)}")
@@ -372,20 +403,73 @@ async def text_to_speech(request: SpeechRequest):
 
     return StreamingResponse(generate_audio(), media_type="audio/wav" if request.response_format == "wav" else "audio/mpeg")
 
+class ModelManageRequest(BaseModel):
+    model: Optional[str] = None
+    all: bool = False
+
+@app.get("/v1/models/loaded")
+async def list_loaded_models():
+    return model_manager.status()
+
+@app.post("/v1/models/load")
+async def load_model(request: ModelManageRequest):
+    if not request.model:
+        raise HTTPException(status_code=400, detail="'model' is required.")
+    model_name, model_config = voice_manager.get_model(request.model)
+    try:
+        model_manager.load(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error loading model '{model_name}': {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to load model '{model_name}': {str(e)}")
+    return model_manager.status()
+
+@app.post("/v1/models/switch")
+async def switch_model(request: ModelManageRequest):
+    if not request.model:
+        raise HTTPException(status_code=400, detail="'model' is required.")
+    model_name, model_config = voice_manager.get_model(request.model)
+    try:
+        model_manager.switch(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error switching to model '{model_name}': {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to switch to model '{model_name}': {str(e)}")
+    return model_manager.status()
+
+@app.post("/v1/models/unload")
+async def unload_model(request: ModelManageRequest):
+    if request.all:
+        model_manager.unload_all()
+    elif request.model:
+        model_manager.unload(request.model)
+    else:
+        raise HTTPException(status_code=400, detail="Specify 'model' or set 'all': true.")
+    return model_manager.status()
+
 @app.get("/v1/models")
 async def list_models():
     models_list = [{"id": name, "object": "model", "created": 1700000000, "owned_by": "gpt-sovits-trt", "description": config.get("description", "")} 
-                   for name, config in voice_manager.voices.items()]
+                   for name, config in voice_manager.models.items()]
     return {"object": "list", "data": models_list}
 
 @app.get("/v1/voices")
 async def list_voices():
-    return voice_manager.voices
+    return voice_manager.list_voice_presets()
 
 @app.post("/v1/voices/reload")
 async def reload_voices():
     voice_manager.load_configs()
-    return {"status": "success", "count": len(voice_manager.voices)}
+    if model_manager.active_model and model_manager.active_model not in voice_manager.models:
+        model_manager.active_model = None
+    return {
+        "status": "success",
+        "models": len(voice_manager.models),
+        "voices": voice_manager.voice_count(),
+        "count": voice_manager.voice_count(),
+    }
 
 if __name__ == "__main__":
     import uvicorn

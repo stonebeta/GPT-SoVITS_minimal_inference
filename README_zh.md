@@ -159,7 +159,7 @@ python onnx2trt.py --help
 *   **ONNX 极速版**: `python api_server_onnx.py` (默认 8001 端口，CPU 用户的福音，部署简单)
 *   **TensorRT 究极版**: `python api_server_trt.py` (默认 8002 端口，显卡在尖叫，性能在狂飙)
 
-👉 **[点击查阅 API 详细文档](./API_USAGE.md)** —— 求求了，看一眼文档吧，都在这里了。
+👉 **[点击查阅 API 详细文档](./API_USAGE_zh.md)** —— 求求了，看一眼文档吧，都在这里了。
 
 ---
 
@@ -210,7 +210,7 @@ docker run -d \
 
 ##### ONNX（GPU / CPU 通用）
 
-ONNX 推理需要预先导出好的 ONNX 模型目录（参见上文“导出模型”），将其挂载到容器内，并在 `voices.json` 中为对应音色配置 `onnx_path`：
+ONNX 推理需要预先导出好的 ONNX 模型目录（参见上文“导出模型”），将其挂载到容器内，并在 `voices.json` 的模型项中配置 `onnx_path`（在该模型的 `voices` 下定义语气预设）：
 
 ``` bash
 # GPU（容器内检测到 CUDA 时自动使用 CUDAExecutionProvider）
@@ -237,6 +237,8 @@ docker run -d \
 |------------|-------|--------------------------------------------------------------------|
 | `API_SERVER` | `pytorch` | `pytorch` 启动 `api_server.py`，`onnx` 启动 `api_server_onnx.py`，`trt` 启动 `api_server_trt.py` |
 | `ONNX_DEVICE` | 自动检测  | ONNX 推理设备：`cpu` 或 `cuda`；未设置时根据容器内 CUDA 是否可用自动选择                 |
+| `AUTO_LOAD_MODEL` | 未设置 | 仅 Docker 启动时生效：可选，支持多个模型 id（英文逗号分隔，如 `firefly,other`），容器内服务就绪后依次预加载，首个加载成功的模型成为激活模型；不设置则保持懒加载 |
+| `G2PW_USE_CUDA` | 自动尝试 | 默认尝试让 G2PW 文本前端 ONNX 使用 CUDA（不可用时回退 CPU）；设为 `0`/`false` 可强制使用 CPU |
 
 > 提示：容器内 ONNX / TRT 服务同样监听 8000 端口（如需修改可在启动命令后追加 `--port <端口>`）。导出的 ONNX 模型与硬件无关，一次导出即可在 CPU / GPU 镜像间通用。
 
@@ -255,7 +257,7 @@ docker run -d \
   ghcr.io/stonebeta/GPT-SoVITS_minimal_inference:latest
 ```
 
-`voices.json` 中对应音色需要配置 `trt_path` 指向 TensorRT 引擎目录（见下方“转换 TensorRT 引擎”）。TensorRT 引擎与 GPU 架构、CUDA 和 TensorRT 版本绑定，建议在目标 GPU 机器上编译。
+`voices.json` 的模型项需要配置 `trt_path` 指向 TensorRT 引擎目录（见下方“转换 TensorRT 引擎”）。TensorRT 引擎与 GPU 架构、CUDA 和 TensorRT 版本绑定，建议在目标 GPU 机器上编译。`voices.json` 结构与 API 调用详见 **[API_USAGE_zh.md](./API_USAGE_zh.md)**。
 
 ##### 转换 ONNX 模型（一次性任务）
 
@@ -284,7 +286,7 @@ docker run -d \
 
 可选参数：`--max_len`（默认 1000）、`--image`（默认 `ghcr.io/stonebeta/GPT-SoVITS_minimal_inference:latest-cpu`）、`--validate`（启用导出精度校验），`--help` 查看全部说明。
 
-> 说明：脚本会自动处理路径挂载（权重只读、输出目录属主调整为当前用户），导出固定使用 CPU，CPU / GPU 镜像均可（`--image` 可切换）。转换完成后按上文 ONNX 方式挂载输出目录，并在 `voices.json` 中配置 `onnx_path` 即可启动。
+> 说明：脚本会自动处理路径挂载（权重只读、输出目录属主调整为当前用户），导出固定使用 CPU，CPU / GPU 镜像均可（`--image` 可切换）。转换完成后按上文 ONNX 方式挂载输出目录，并在 `voices.json` 的模型项中配置 `onnx_path` 即可启动。
 
 ##### 转换 TensorRT 引擎（一次性任务，需 NVIDIA GPU）
 
@@ -303,7 +305,7 @@ docker run -d \
 
 可选参数：`--precision`（`auto`/`fp32`/`fp16`/`int8`/`fp8`，默认 `auto`；`fp32` 不启用 `--fp16`，按 ONNX 图精度编译，音质最好）、`--shape_profile`（`auto`/`small`/`fitted`/`medium`/`large`，默认 `fitted`）、`--workspace`（默认 2048 MB）、`--opt_level`、`--image`（默认 `ghcr.io/stonebeta/GPT-SoVITS_minimal_inference:latest`；使用本地构建的镜像可传 `gpt-sovits-gpu:latest`），`--help` 查看全部说明。
 
-> 说明：脚本会自动挂载 ONNX 目录（只读）与引擎输出目录，并将产物属主调整为当前用户。编译完成后将输出目录挂载到 `/app/onnx_export`，在 `voices.json` 中配置 `trt_path` 后用 GPU 镜像（`API_SERVER=trt`）启动即可。TensorRT 引擎与 GPU 架构、CUDA 和 TensorRT 版本绑定，换硬件或升级环境后需重新编译。
+> 说明：脚本会自动挂载 ONNX 目录（只读）与引擎输出目录，并将产物属主调整为当前用户。编译完成后将输出目录挂载到 `/app/onnx_export`，在 `voices.json` 的模型项中配置 `trt_path` 后用 GPU 镜像（`API_SERVER=trt`）启动即可。TensorRT 引擎与 GPU 架构、CUDA 和 TensorRT 版本绑定，换硬件或升级环境后需重新编译。
 
 ------------------------------------------------------------------------
 

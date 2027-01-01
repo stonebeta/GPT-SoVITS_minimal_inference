@@ -30,6 +30,13 @@ warnings.filterwarnings("ignore")
 model_version = "1.1"
 
 
+def _g2pw_use_cuda() -> bool:
+    value = os.environ.get("G2PW_USE_CUDA")
+    if value is None or value.strip() == "":
+        return True
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
 def predict(session, onnx_input: Dict[str, Any], labels: List[str]) -> Tuple[List[str], List[float]]:
     all_preds = []
     all_confidences = []
@@ -93,7 +100,8 @@ class G2PWOnnxConverter:
         sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
         sess_options.intra_op_num_threads = 2 if torch.cuda.is_available() else 0
-        if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
+        use_cuda = _g2pw_use_cuda()
+        if use_cuda and "CUDAExecutionProvider" in onnxruntime.get_available_providers():
             self.session_g2pW = onnxruntime.InferenceSession(
                 os.path.join(uncompress_path, "g2pW.onnx"),
                 sess_options=sess_options,
