@@ -53,4 +53,112 @@ case "$API_SERVER" in
         ;;
 esac
 
-exec python "$server" "$@"
+if [ -z "${AUTO_LOAD_MODEL:-}" ]; then
+    exec python "$server" "$@"
+fi
+
+API_PORT=8000
+API_HOST=127.0.0.1
+prev_arg=""
+for arg in "$@"; do
+    case "$arg" in
+        --port=*) API_PORT="${arg#*=}" ;;
+        --host=*) API_HOST="${arg#*=}" ;;
+    esac
+    if [ "$prev_arg" = "--port" ]; then
+        API_PORT="$arg"
+    elif [ "$prev_arg" = "--host" ]; then
+        API_HOST="$arg"
+    fi
+    prev_arg="$arg"
+done
+
+python "$server" "$@" &
+server_pid=$!
+
+forward_signal() {
+    kill -TERM "$server_pid" 2>/dev/null || true
+}
+trap forward_signal TERM INT
+
+API_HOST="$API_HOST" API_PORT="$API_PORT" SERVER_PID="$server_pid" python - <<'PY' || true
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+raw = os.environ.get("AUTO_LOAD_MODEL", "").strip()
+if not raw or raw.lower() in ("0", "false", "no", "off", "none"):
+    sys.exit(0)
+
+models = []
+for item in re.split(r"[,;\s]+", raw):
+    if item and item not in models:
+        models.append(item)
+
+host = os.environ.get("API_HOST", "127.0.0.1")
+if host in ("", "0.0.0.0", "::", "[::]"):
+    host = "127.0.0.1"
+port = os.environ.get("API_PORT", "8000")
+base = f"http://{host}:{port}"
+try:
+    server_pid = int(os.environ.get("SERVER_PID", "0") or 0)
+except ValueError:
+    server_pid = 0
+
+
+def server_alive():
+    if server_pid <= 0:
+        return True
+    try:
+        os.kill(server_pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+deadline = time.time() + 180
+while True:
+    if not server_alive():
+        print("AUTO_LOAD_MODEL: API server exited before becoming ready.", flush=True)
+        sys.exit(1)
+    try:
+        with urllib.request.urlopen(base + "/v1/models", timeout=2) as resp:
+            if resp.status == 200:
+                break
+    except Exception:
+        pass
+    if time.time() > deadline:
+        print("AUTO_LOAD_MODEL: timed out waiting for API server.", flush=True)
+        sys.exit(1)
+    time.sleep(0.5)
+
+for model in models:
+    print(f"AUTO_LOAD_MODEL: preloading model '{model}'...", flush=True)
+    payload = json.dumps({"model": model}).encode("utf-8")
+    request = urllib.request.Request(
+        base + "/v1/models/load",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=600) as resp:
+            resp.read()
+            print(f"AUTO_LOAD_MODEL: model '{model}' loaded (HTTP {resp.status}).", flush=True)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(f"AUTO_LOAD_MODEL: failed to load '{model}': HTTP {e.code} {body}", flush=True)
+    except Exception as e:
+        print(f"AUTO_LOAD_MODEL: failed to load '{model}': {e}", flush=True)
+PY
+
+if wait "$server_pid"; then
+    exit 0
+else
+    status=$?
+    exit "$status"
+fi

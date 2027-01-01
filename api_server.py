@@ -12,6 +12,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 
+from voice_config import VoiceConfigManager
+from model_runtime import RuntimeModelManager
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gpt-sovits-api")
@@ -34,76 +37,54 @@ parser.add_argument("--bert_path", default=os.environ.get("BERT_PATH", "pretrain
 parser.add_argument("--voices_config", default=os.environ.get("VOICES_CONFIG", "config/voices.json"))
 args, _ = parser.parse_known_args()
 
-class ModelManager:
-    """Manages loading and caching of GPT-SoVITS model engines."""
+class ModelManager(RuntimeModelManager):
+    """Manages loading, caching and lifecycle of GPT-SoVITS model engines."""
+    backend = "pytorch"
+
     def __init__(self, cnhubert_base_path: str, bert_path: str):
-        self.engines: Dict[str, GPTSoVITSOptimizedInference] = {}
+        super().__init__()
+        self.device = "cuda"
         self.cnhubert_base_path = cnhubert_base_path
         self.bert_path = bert_path
 
-    def get_engine(self, gpt_path: str, sovits_path: str) -> GPTSoVITSOptimizedInference:
-        key = f"{gpt_path}|{sovits_path}"
-        if key not in self.engines:
-            logger.info(f"Loading new model engine: GPT={gpt_path}, SoVITS={sovits_path}")
-            full_gpt_path = gpt_path if os.path.isabs(gpt_path) else os.path.normpath(os.path.join(cwd, gpt_path))
-            full_sovits_path = sovits_path if os.path.isabs(sovits_path) else os.path.normpath(os.path.join(cwd, sovits_path))
-            
-            engine = GPTSoVITSOptimizedInference(
-                gpt_path=full_gpt_path,
-                sovits_path=full_sovits_path,
-                cnhubert_base_path=os.path.normpath(os.path.join(cwd, self.cnhubert_base_path)),
-                bert_path=os.path.normpath(os.path.join(cwd, self.bert_path))
-            )
-            self.engines[key] = engine
-        return self.engines[key]
+    def _cache_key(self, model_config: Dict[str, Any]) -> str:
+        gpt_path = model_config.get("gpt_path")
+        sovits_path = model_config.get("sovits_path")
+        if not gpt_path or not sovits_path:
+            raise ValueError("gpt_path or sovits_path is missing in model config.")
+        return f"{gpt_path}|{sovits_path}"
 
-class VoiceManager:
-    """Manages voice configurations from voices.json."""
-    def __init__(self, config_path: str):
-        self.config_path = os.path.normpath(os.path.join(cwd, config_path))
-        self.voices: Dict[str, Any] = {}
-        self.load_configs()
+    def _entry_info(self, model_config: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "gpt_path": model_config.get("gpt_path"),
+            "sovits_path": model_config.get("sovits_path"),
+        }
 
-    def load_configs(self):
-        if not os.path.exists(self.config_path):
-            logger.warning(f"Config file {self.config_path} not found. Initializing empty config with template.")
-            os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-            self.voices = {}
-            example_config = {
-                "example": {
-                    "gpt_path": "pretrained_models/example_gpt.ckpt",
-                    "sovits_path": "pretrained_models/example_sovits.pth",
-                    "ref_audio": "pretrained_models/example_ref.wav",
-                    "ref_text": "参考音频内容",
-                    "ref_lang": "zh",
-                    "description": "示例语音配置",
-                    "defaults": {"speed": 1.0, "top_k": 15, "top_p": 1.0, "temperature": 1.0, "pause_length": 0.3}
-                }
-            }
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(example_config, f, indent=4, ensure_ascii=False)
-        else:
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                self.voices = json.load(f)
-        logger.info(f"Loaded {len(self.voices)} voice configurations.")
-
-    def get_voice(self, name: str) -> Dict[str, Any]:
-        if name not in self.voices:
-            self.load_configs()
-        if name not in self.voices:
-            raise HTTPException(status_code=404, detail=f"Voice '{name}' not found.")
-        return self.voices[name]
+    def _create_engine(self, model_config: Dict[str, Any]) -> GPTSoVITSOptimizedInference:
+        gpt_path = model_config.get("gpt_path")
+        sovits_path = model_config.get("sovits_path")
+        if not gpt_path or not sovits_path:
+            raise ValueError("gpt_path or sovits_path is missing in model config.")
+        logger.info(f"Loading new model engine: GPT={gpt_path}, SoVITS={sovits_path}")
+        full_gpt_path = gpt_path if os.path.isabs(gpt_path) else os.path.normpath(os.path.join(cwd, gpt_path))
+        full_sovits_path = sovits_path if os.path.isabs(sovits_path) else os.path.normpath(os.path.join(cwd, sovits_path))
+        return GPTSoVITSOptimizedInference(
+            gpt_path=full_gpt_path,
+            sovits_path=full_sovits_path,
+            cnhubert_base_path=os.path.normpath(os.path.join(cwd, self.cnhubert_base_path)),
+            bert_path=os.path.normpath(os.path.join(cwd, self.bert_path))
+        )
 
 # Initialize global managers using parsed args or env
 model_manager = ModelManager(args.cnhubert_path, args.bert_path)
-voice_manager = VoiceManager(args.voices_config)
+voice_manager = VoiceConfigManager(args.voices_config, cwd=cwd, logger=logger)
 
 app = FastAPI(title="GPT-SoVITS Optimized OpenAI API")
 
 class SpeechRequest(BaseModel):
     input: str
     voice: str = "default"
-    model: str = "gpt-sovits-v2"
+    model: Optional[str] = None
     response_format: str = "wav"
     speed: Optional[float] = None
     top_k: Optional[int] = None
@@ -125,7 +106,9 @@ def audio_array_to_wav_chunk(audio_data: np.ndarray, sr: int):
 
 @app.post("/v1/audio/speech")
 async def text_to_speech(request: SpeechRequest):
-    voice_config = voice_manager.get_voice(request.voice)
+    model_name, model_config, voice_name, voice_config = voice_manager.resolve(
+        request.model or model_manager.active_model, request.voice
+    )
     defaults = voice_config.get("defaults", {})
     
     speed = request.speed if request.speed is not None else defaults.get("speed", 1.0)
@@ -142,8 +125,18 @@ async def text_to_speech(request: SpeechRequest):
     if not ref_audio:
         raise HTTPException(status_code=400, detail="Reference audio path is missing.")
 
+    gpt_path = model_config.get("gpt_path")
+    sovits_path = model_config.get("sovits_path")
+    if not gpt_path or not sovits_path:
+        raise HTTPException(
+            status_code=400,
+            detail=f"gpt_path or sovits_path is missing in model config '{model_name}'.",
+        )
+
     try:
-        engine = model_manager.get_engine(voice_config["gpt_path"], voice_config["sovits_path"])
+        engine = model_manager.get_engine(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Error loading engine: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load model: {str(e)}")
@@ -171,20 +164,73 @@ async def text_to_speech(request: SpeechRequest):
 
     return StreamingResponse(generate_audio(), media_type="audio/wav" if request.response_format == "wav" else "audio/mpeg")
 
+class ModelManageRequest(BaseModel):
+    model: Optional[str] = None
+    all: bool = False
+
+@app.get("/v1/models/loaded")
+async def list_loaded_models():
+    return model_manager.status()
+
+@app.post("/v1/models/load")
+async def load_model(request: ModelManageRequest):
+    if not request.model:
+        raise HTTPException(status_code=400, detail="'model' is required.")
+    model_name, model_config = voice_manager.get_model(request.model)
+    try:
+        model_manager.load(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error loading model '{model_name}': {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to load model '{model_name}': {str(e)}")
+    return model_manager.status()
+
+@app.post("/v1/models/switch")
+async def switch_model(request: ModelManageRequest):
+    if not request.model:
+        raise HTTPException(status_code=400, detail="'model' is required.")
+    model_name, model_config = voice_manager.get_model(request.model)
+    try:
+        model_manager.switch(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error switching to model '{model_name}': {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to switch to model '{model_name}': {str(e)}")
+    return model_manager.status()
+
+@app.post("/v1/models/unload")
+async def unload_model(request: ModelManageRequest):
+    if request.all:
+        model_manager.unload_all()
+    elif request.model:
+        model_manager.unload(request.model)
+    else:
+        raise HTTPException(status_code=400, detail="Specify 'model' or set 'all': true.")
+    return model_manager.status()
+
 @app.get("/v1/models")
 async def list_models():
     models_list = [{"id": name, "object": "model", "created": 1700000000, "owned_by": "gpt-sovits", "description": config.get("description", "")} 
-                   for name, config in voice_manager.voices.items()]
+                   for name, config in voice_manager.models.items()]
     return {"object": "list", "data": models_list}
 
 @app.get("/v1/voices")
 async def list_voices():
-    return voice_manager.voices
+    return voice_manager.list_voice_presets()
 
 @app.post("/v1/voices/reload")
 async def reload_voices():
     voice_manager.load_configs()
-    return {"status": "success", "count": len(voice_manager.voices)}
+    if model_manager.active_model and model_manager.active_model not in voice_manager.models:
+        model_manager.active_model = None
+    return {
+        "status": "success",
+        "models": len(voice_manager.models),
+        "voices": voice_manager.voice_count(),
+        "count": voice_manager.voice_count(),
+    }
 
 if __name__ == "__main__":
     import uvicorn

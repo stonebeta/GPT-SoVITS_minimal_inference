@@ -12,6 +12,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 
+from voice_config import VoiceConfigManager
+from model_runtime import RuntimeModelManager
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gpt-sovits-onnx-api")
@@ -34,59 +37,46 @@ parser.add_argument("--voices_config", default=os.environ.get("VOICES_CONFIG", "
 parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
 args, _ = parser.parse_known_args()
 
-class ModelManager:
-    """Manages loading and caching of GPT-SoVITS ONNX engines."""
+class ModelManager(RuntimeModelManager):
+    """Manages loading, caching and lifecycle of GPT-SoVITS ONNX engines."""
+    backend = "onnx"
+
     def __init__(self, bert_path: str, device: str):
-        self.engines: Dict[str, GPTSoVITS_ONNX_Streaming_Inference] = {}
+        super().__init__()
         self.bert_path = bert_path
         self.device = device
 
-    def get_engine(self, onnx_dir: str) -> GPTSoVITS_ONNX_Streaming_Inference:
-        if onnx_dir not in self.engines:
-            logger.info(f"Loading new ONNX model engine from: {onnx_dir}")
-            full_onnx_dir = onnx_dir if os.path.isabs(onnx_dir) else os.path.normpath(os.path.join(cwd, onnx_dir))
-            
-            engine = GPTSoVITS_ONNX_Streaming_Inference(
-                onnx_dir=full_onnx_dir,
-                bert_path=os.path.normpath(os.path.join(cwd, self.bert_path)),
-                device=self.device
-            )
-            self.engines[onnx_dir] = engine
-        return self.engines[onnx_dir]
+    def _cache_key(self, model_config: Dict[str, Any]) -> str:
+        onnx_path = model_config.get("onnx_path")
+        if not onnx_path:
+            raise ValueError("onnx_path is missing in model config.")
+        return onnx_path
 
-class VoiceManager:
-    """Manages voice configurations from voices.json."""
-    def __init__(self, config_path: str):
-        self.config_path = os.path.normpath(os.path.join(cwd, config_path))
-        self.voices: Dict[str, Any] = {}
-        self.load_configs()
+    def _entry_info(self, model_config: Dict[str, Any]) -> Dict[str, Any]:
+        return {"onnx_path": model_config.get("onnx_path")}
 
-    def load_configs(self):
-        if not os.path.exists(self.config_path):
-            logger.warning(f"Config file {self.config_path} not found.")
-            self.voices = {}
-        else:
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                self.voices = json.load(f)
-        logger.info(f"Loaded {len(self.voices)} voice configurations.")
-
-    def get_voice(self, name: str) -> Dict[str, Any]:
-        if name not in self.voices:
-            self.load_configs()
-        if name not in self.voices:
-            raise HTTPException(status_code=404, detail=f"Voice '{name}' not found.")
-        return self.voices[name]
+    def _create_engine(self, model_config: Dict[str, Any]) -> GPTSoVITS_ONNX_Streaming_Inference:
+        onnx_path = model_config.get("onnx_path")
+        if not onnx_path:
+            raise ValueError("onnx_path is missing in model config.")
+        logger.info(f"Loading new ONNX model engine from: {onnx_path}")
+        full_onnx_dir = onnx_path if os.path.isabs(onnx_path) else os.path.normpath(os.path.join(cwd, onnx_path))
+        return GPTSoVITS_ONNX_Streaming_Inference(
+            onnx_dir=full_onnx_dir,
+            bert_path=os.path.normpath(os.path.join(cwd, self.bert_path)),
+            device=self.device
+        )
 
 # Initialize global managers
 model_manager = ModelManager(args.bert_path, args.device)
-voice_manager = VoiceManager(args.voices_config)
+voice_manager = VoiceConfigManager(args.voices_config, cwd=cwd, logger=logger)
 
 app = FastAPI(title="GPT-SoVITS ONNX API")
 
 class SpeechRequest(BaseModel):
     input: str
     voice: str = "default"
-    model: str = "gpt-sovits-v2"
+    model: Optional[str] = None
     response_format: str = "wav"
     speed: Optional[float] = None
     top_k: Optional[int] = None
@@ -106,7 +96,9 @@ def audio_array_to_wav_chunk(audio_data: np.ndarray, sr: int):
 
 @app.post("/v1/audio/speech")
 async def text_to_speech(request: SpeechRequest):
-    voice_config = voice_manager.get_voice(request.voice)
+    model_name, model_config, voice_name, voice_config = voice_manager.resolve(
+        request.model or model_manager.active_model, request.voice
+    )
     defaults = voice_config.get("defaults", {})
     
     speed = request.speed if request.speed is not None else defaults.get("speed", 1.0)
@@ -120,15 +112,17 @@ async def text_to_speech(request: SpeechRequest):
     ref_text = request.ref_text or voice_config.get("ref_text")
     ref_lang = request.ref_lang or voice_config.get("ref_lang", "zh")
 
-    onnx_path = voice_config.get("onnx_path")
-    if not onnx_path:
-        raise HTTPException(status_code=400, detail="onnx_path is missing in voice config.")
-
     if not ref_audio:
         raise HTTPException(status_code=400, detail="Reference audio path is missing.")
 
+    onnx_path = model_config.get("onnx_path")
+    if not onnx_path:
+        raise HTTPException(status_code=400, detail=f"onnx_path is missing in model config '{model_name}'.")
+
     try:
-        engine = model_manager.get_engine(onnx_path)
+        engine = model_manager.get_engine(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Error loading ONNX engine: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load ONNX model: {str(e)}")
@@ -157,20 +151,73 @@ async def text_to_speech(request: SpeechRequest):
 
     return StreamingResponse(generate_audio(), media_type="audio/wav" if request.response_format == "wav" else "audio/mpeg")
 
+class ModelManageRequest(BaseModel):
+    model: Optional[str] = None
+    all: bool = False
+
+@app.get("/v1/models/loaded")
+async def list_loaded_models():
+    return model_manager.status()
+
+@app.post("/v1/models/load")
+async def load_model(request: ModelManageRequest):
+    if not request.model:
+        raise HTTPException(status_code=400, detail="'model' is required.")
+    model_name, model_config = voice_manager.get_model(request.model)
+    try:
+        model_manager.load(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error loading model '{model_name}': {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to load model '{model_name}': {str(e)}")
+    return model_manager.status()
+
+@app.post("/v1/models/switch")
+async def switch_model(request: ModelManageRequest):
+    if not request.model:
+        raise HTTPException(status_code=400, detail="'model' is required.")
+    model_name, model_config = voice_manager.get_model(request.model)
+    try:
+        model_manager.switch(model_name, model_config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error switching to model '{model_name}': {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to switch to model '{model_name}': {str(e)}")
+    return model_manager.status()
+
+@app.post("/v1/models/unload")
+async def unload_model(request: ModelManageRequest):
+    if request.all:
+        model_manager.unload_all()
+    elif request.model:
+        model_manager.unload(request.model)
+    else:
+        raise HTTPException(status_code=400, detail="Specify 'model' or set 'all': true.")
+    return model_manager.status()
+
 @app.get("/v1/models")
 async def list_models():
     models_list = [{"id": name, "object": "model", "created": 1700000000, "owned_by": "gpt-sovits-onnx", "description": config.get("description", "")} 
-                   for name, config in voice_manager.voices.items()]
+                   for name, config in voice_manager.models.items()]
     return {"object": "list", "data": models_list}
 
 @app.get("/v1/voices")
 async def list_voices():
-    return voice_manager.voices
+    return voice_manager.list_voice_presets()
 
 @app.post("/v1/voices/reload")
 async def reload_voices():
     voice_manager.load_configs()
-    return {"status": "success", "count": len(voice_manager.voices)}
+    if model_manager.active_model and model_manager.active_model not in voice_manager.models:
+        model_manager.active_model = None
+    return {
+        "status": "success",
+        "models": len(voice_manager.models),
+        "voices": voice_manager.voice_count(),
+        "count": voice_manager.voice_count(),
+    }
 
 if __name__ == "__main__":
     import uvicorn

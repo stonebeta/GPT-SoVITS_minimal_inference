@@ -214,7 +214,7 @@ docker run -d \
 
 ##### ONNX (GPU / CPU)
 
-ONNX inference requires a pre-exported ONNX model directory (see "Export Model" above). Mount it into the container and set `onnx_path` for the voice in `voices.json`:
+ONNX inference requires a pre-exported ONNX model directory (see "Export Model" above). Mount it into the container and set `onnx_path` in the model entry of `voices.json` (with voice presets defined under that model's `voices`):
 
 ```bash
 # GPU (automatically uses CUDAExecutionProvider when CUDA is available in the container)
@@ -241,6 +241,8 @@ docker run -d \
 |----------------------|-------------|---------------------------------------------------------------------------------------------|
 | `API_SERVER`         | `pytorch` | `pytorch` launches `api_server.py`, `onnx` launches `api_server_onnx.py`, `trt` launches `api_server_trt.py` |
 | `ONNX_DEVICE`        | auto-detect | ONNX device: `cpu` or `cuda`; when unset, chosen automatically based on CUDA availability   |
+| `AUTO_LOAD_MODEL`    | unset       | Docker startup only: optional model ID(s), comma-separated (e.g. `firefly,other`), preloaded after the server is ready; first loaded model becomes active; unset keeps lazy loading |
+| `G2PW_USE_CUDA`      | auto        | By default tries CUDA for the G2PW text-frontend ONNX model (falls back to CPU if unavailable); set to `0`/`false` to force CPU |
 
 > Tip: ONNX / TRT servers inside the container also listen on port 8000 (append `--port <port>` to override). Exported ONNX models are hardware-agnostic, so a single export works across both CPU and GPU images.
 
@@ -259,7 +261,7 @@ docker run -d \
   ghcr.io/stonebeta/GPT-SoVITS_minimal_inference:latest
 ```
 
-Set `trt_path` for the voice in `voices.json` to the TensorRT engine directory (see "Convert to TensorRT Engines" below). TensorRT engines are tied to the GPU architecture, CUDA and TensorRT versions, so compile them on the target GPU machine.
+Set `trt_path` in the model entry of `voices.json` to the TensorRT engine directory (see "Convert to TensorRT Engines" below). TensorRT engines are tied to the GPU architecture, CUDA and TensorRT versions, so compile them on the target GPU machine. See **[API_USAGE.md](./API_USAGE.md)** for the `voices.json` schema and API usage.
 
 ##### Convert ONNX Models (One-off)
 
@@ -288,7 +290,7 @@ Or pass arguments directly:
 
 Optional flags: `--max_len` (default 1000), `--image` (default `ghcr.io/stonebeta/GPT-SoVITS_minimal_inference:latest-cpu`), `--validate` (enable export accuracy validation), and `--help` for the full usage.
 
-> Note: The script handles bind mounts (weights read-only, output ownership set to the current user). Export runs on CPU, so either image works (`--image` to switch). After conversion, mount the output directory as described in the ONNX section above and set `onnx_path` in `voices.json`.
+> Note: The script handles bind mounts (weights read-only, output ownership set to the current user). Export runs on CPU, so either image works (`--image` to switch). After conversion, mount the output directory as described in the ONNX section above and set `onnx_path` in the model entry of `voices.json`.
 
 ##### Convert to TensorRT Engines (One-off, NVIDIA GPU required)
 
@@ -307,7 +309,7 @@ After exporting ONNX as above, compile it to TensorRT engines (the container run
 
 Optional flags: `--precision` (`auto`/`fp32`/`fp16`/`int8`/`fp8`, default `auto`; `fp32` omits `--fp16` and follows ONNX graph precision for best quality), `--shape_profile` (`auto`/`small`/`fitted`/`medium`/`large`, default `fitted`), `--workspace` (default 2048 MB), `--opt_level`, `--image` (default `ghcr.io/stonebeta/GPT-SoVITS_minimal_inference:latest`; pass `gpt-sovits-gpu:latest` for a locally built image), and `--help` for the full usage.
 
-> Note: The script mounts the ONNX directory read-only and the engine output directory read-write, and adjusts output ownership to the current user. After compilation, mount the output directory at `/app/onnx_export`, set `trt_path` in `voices.json`, and start the GPU image with `API_SERVER=trt`. TensorRT engines are tied to the GPU architecture, CUDA and TensorRT versions; recompile when hardware or environment changes.
+> Note: The script mounts the ONNX directory read-only and the engine output directory read-write, and adjusts output ownership to the current user. After compilation, mount the output directory at `/app/onnx_export`, set `trt_path` in the model entry of `voices.json`, and start the GPU image with `API_SERVER=trt`. TensorRT engines are tied to the GPU architecture, CUDA and TensorRT versions; recompile when hardware or environment changes.
 
 ---
 

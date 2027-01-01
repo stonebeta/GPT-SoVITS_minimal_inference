@@ -7,6 +7,7 @@ import os
 import librosa
 import soundfile as sf
 import sys
+import tempfile
 import time
 import json
 from transformers import AutoTokenizer
@@ -199,6 +200,8 @@ class TRTModule:
             
         # 3. Execute
         try:
+            current_stream = torch.cuda.current_stream(self.device)
+            self.stream.wait_stream(current_stream)
             if hasattr(self.context, 'execute_async_v3'):
                 self.context.execute_async_v3(self.stream.cuda_stream)
             elif hasattr(self.context, 'execute_v3'):
@@ -210,6 +213,8 @@ class TRTModule:
             
             if sync:
                 self.stream.synchronize()
+            else:
+                current_stream.wait_stream(self.stream)
         except Exception as e:
             print(f"Error during TRT execution: {e}")
             raise e
@@ -308,31 +313,83 @@ class GPTSoVITS_TRT_Inference:
 
         self.warmup()
 
+    def _warmup_librosa(self):
+        sr = int(self.hps["data"]["sampling_rate"])
+        fd, wav_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        try:
+            sf.write(wav_path, np.zeros(4800, dtype=np.float32), 48000)
+            librosa.load(wav_path, sr=16000)
+            if sr != 16000:
+                librosa.load(wav_path, sr=sr)
+        finally:
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+
     def warmup(self):
         print("Warming up models...")
-        # Text Cleaner Warmup
+        # Text Cleaner / frontend Warmup (loads G2P, LangSegmenter, tokenizer)
         try:
             _ = clean_text("预热", "zh", self.version)
-        except:
-            pass
-        
+            self.get_phones_and_bert("你好，预热测试。", "zh", self.version, default_lang="zh")
+            self.get_phones_and_bert("你好，预热测试。", "auto", self.version, default_lang="zh")
+        except Exception as e:
+            print(f"  - Text frontend warmup warning: {e}")
+
+        # Audio loading / resampling first-use warmup (numba/soxr/soundfile init)
+        try:
+            print("  - Warming up audio loader / resampler...")
+            self._warmup_librosa()
+        except Exception as e:
+            print(f"  - Audio loader warmup warning: {e}")
+
         # Real Engine Warmup
         try:
             print("  - Warming up SSL & VQ...")
             dummy_audio = torch.zeros((1, 48000), device=self.device, dtype=self.precision)
             ssl_out = self.model_ssl({"audio": dummy_audio})["last_hidden_state"]
             self.model_vq({"ssl_content": ssl_out})
-            
+        except Exception as e:
+            print(f"  - SSL/VQ warmup warning: {e}")
+
+        try:
             print("  - Warming up BERT...")
             dummy_ids = torch.zeros((1, 32), dtype=torch.int64, device=self.device)
             self.model_bert({"input_ids": dummy_ids, "attention_mask": dummy_ids, "token_type_ids": dummy_ids})
-            
+        except Exception as e:
+            print(f"  - BERT warmup warning: {e}")
+
+        try:
             print("  - Warming up GPT...")
             dummy_phones = torch.zeros((1, 32), dtype=torch.int64, device=self.device)
             dummy_bert = torch.zeros((1, 1024, 32), dtype=self.precision, device=self.device)
             dummy_prompt = torch.zeros((1, 20), dtype=torch.int64, device=self.device)
-            self.model_gpt_enc({"phoneme_ids": dummy_phones, "prompts": dummy_prompt, "bert_feature": dummy_bert})
-            
+            gpt_enc_out = self.model_gpt_enc({
+                "phoneme_ids": dummy_phones,
+                "prompts": dummy_prompt,
+                "bert_feature": dummy_bert
+            })
+
+            print("  - Warming up GPT Step...")
+            step_outputs = {
+                "k_cache_new": gpt_enc_out["k_cache"].clone(),
+                "v_cache_new": gpt_enc_out["v_cache"].clone(),
+            }
+            self.model_gpt_step({
+                "samples": torch.zeros((1, 1), dtype=torch.int64, device=self.device),
+                "k_cache": gpt_enc_out["k_cache"],
+                "v_cache": gpt_enc_out["v_cache"],
+                "x_len": gpt_enc_out["x_len"],
+                "y_len": gpt_enc_out["y_len"],
+                "idx": torch.zeros((1,), dtype=torch.int64, device=self.device),
+            }, outputs=step_outputs)
+            del step_outputs
+        except Exception as e:
+            print(f"  - GPT warmup warning: {e}")
+
+        try:
             print("  - Warming up SoVITS...")
             dummy_sem = torch.zeros((1, 1, 32), dtype=torch.int64, device=self.device)
             dummy_seq = torch.zeros((1, 32), dtype=torch.int64, device=self.device)
@@ -344,17 +401,27 @@ class GPTSoVITS_TRT_Inference:
                 "sv_emb": dummy_emb, "noise_scale": torch.tensor([0.5], device=self.device),
                 "speed": torch.tensor([1.0], device=self.device)
             })
+        except Exception as e:
+            print(f"  - SoVITS warmup warning: {e}")
 
+        try:
             print("  - Warming up spectrogram model...")
             dummy_wav_spec = torch.zeros((1, 48000), device=self.device, dtype=self.precision)
             self.model_spectrogram({"audio": dummy_wav_spec})
+        except Exception as e:
+            print(f"  - Spectrogram warmup warning: {e}")
 
+        try:
             print("  - Warming up sv_embedding model...")
             dummy_wav_sv = torch.zeros((1, 16000), device=self.device, dtype=self.precision)
             self.model_sv_embedding({"audio": dummy_wav_sv})
         except Exception as e:
-            print(f"Warmup warning (some engines might have strict shapes): {e}")
-            
+            print(f"  - SV embedding warmup warning: {e}")
+
+        try:
+            torch.cuda.synchronize(self.device)
+        except Exception:
+            pass
         print("Warmup complete.")
 
     def get_bert_feature(self, text, word2ph, language):
